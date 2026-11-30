@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Local MP4 Screen Recorder</title>
+<style>
+body{font:16px system-ui;background:#f1f5f9;color:#172033;margin:0;padding:28px}
+main{max-width:560px;margin:8vh auto;background:white;border:1px solid #dbe2ea;border-radius:16px;padding:28px;box-shadow:0 8px 30px #16243b12}
+h1{margin:0 0 8px;font-size:27px} p{line-height:1.55} label{display:block;margin:20px 0}
+button,a.save{font:inherit;border:0;border-radius:8px;padding:12px 17px;cursor:pointer;background:#1d4ed8;color:white;text-decoration:none;display:inline-block}
+#stop{background:#b91c1c}button:disabled{opacity:.45;cursor:default}#clock{font:600 36px monospace;margin:20px 0}#status{overflow-wrap:anywhere}[hidden]{display:none!important}
+</style>
+<main>
+<h1>Local MP4 Screen Recorder</h1><p>Record your screen with optional microphone audio. Saves H.264/AAC MP4 for Windows Media Player. No uploads or external services.</p>
+<label><input id="voice" type="checkbox" checked> Include my microphone</label>
+<button id="start">Start recording</button> <button id="stop" disabled>Stop recording</button>
+<div id="clock">00:00:00</div><p id="status" role="status">Ready. Choose Entire screen when prompted.</p>
+<a id="save" class="save" hidden>Download MP4</a><video id="preview" controls playsinline hidden style="width:100%;margin-top:18px;background:#111"></video><p id="format" style="font-size:13px"></p>
+<p><small>Keep this tab open. Stop here or use the browser's Stop sharing control. Save before starting another recording.</small></p>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+let screen,mic,rec,timer,url,started,chunks=[],warning='',finalizing=false;
+/* Converts ordinary unencrypted fragmented MP4 into an indexed, non-fragmented MP4.
+   No re-encoding, network access, or third-party dependencies. */
+async function finalizeMP4(blob) {
+ const b=new Uint8Array(await blob.arrayBuffer()), d=new DataView(b.buffer);
+ const u=p=>d.getUint32(p), i=p=>d.getInt32(p), u64=p=>{let n=Number(d.getBigUint64(p));if(!Number.isSafeInteger(n))throw Error('64-bit value too large');return n;};
+ const str=(p,n=4)=>String.fromCharCode(...b.subarray(p,p+n));
+ const B=(...ns)=>Uint8Array.from(ns), U=n=>{if(!Number.isInteger(n)||n<0||n>0xffffffff)throw Error('MP4 value exceeds 32-bit range');const a=new Uint8Array(4);new DataView(a.buffer).setUint32(0,n);return a;}, I=n=>{const a=new Uint8Array(4);new DataView(a.buffer).setInt32(0,n);return a;};
+ const S=s=>Uint8Array.from(s,c=>c.charCodeAt(0));
+ const join=arr=>{let a=new Uint8Array(arr.reduce((n,x)=>n+x.length,0)),p=0;for(const x of arr){a.set(x,p);p+=x.length;}return a;};
+ const box=(t,...xs)=>join([U(8+xs.reduce((n,x)=>n+x.length,0)),S(t),...xs]);
+ const full=(t,v,...xs)=>box(t,B(v,0,0,0),...xs);
+ const boxes=(start,end)=>{const arr=[];for(let p=start;p<end;){if(p+8>end)throw Error('Invalid MP4 box header');let size=u(p),h=8;if(size===1){size=u64(p+8);h=16;}if(!size)size=end-p;if(size<h||p+size>end)throw Error('Invalid MP4 box size');arr.push({t:str(p+4),p,q:p+h,e:p+size});p+=size;}return arr;};
+ const kids=x=>boxes(x.q,x.e), get=(x,t)=>kids(x).find(y=>y.t===t), need=(x,t)=>{let a=get(x,t);if(!a)throw Error('Missing '+t);return a;}, raw=x=>b.subarray(x.p,x.e), flags=x=>u(x.q)&0xffffff;
+ const top=boxes(0,b.length), moov=top.find(x=>x.t==='moov'), frags=top.filter(x=>x.t==='moof'), ft=top.find(x=>x.t==='ftyp');
+ if(!moov||!ft)throw Error('Not an MP4 file');if(!frags.length)return blob;
+ const movie=need(moov,'mvhd'), scale=(x)=>u(x.q+(b[x.q]===1?20:12)), movieScale=scale(movie), tracks=new Map();
+ const mvex=need(moov,'mvex'), defaults=new Map();
+ for(const x of kids(mvex).filter(x=>x.t==='trex'))defaults.set(u(x.q+4),{desc:u(x.q+8),dur:u(x.q+12),size:u(x.q+16),fl:u(x.q+20)});
+ for(const tr of kids(moov).filter(x=>x.t==='trak')){const tk=need(tr,'tkhd'), md=need(tr,'mdia'), mh=need(md,'mdhd'), hd=need(md,'hdlr'), mi=need(md,'minf'), st=need(mi,'stbl'), sd=need(st,'stsd'), id=u(tk.q+(b[tk.q]===1?20:12)), kind=str(hd.q+8);if(!['vide','soun'].includes(kind))throw Error('Unsupported track');const codec=str(sd.q+12);if(kind==='vide'&&!['avc1','avc3'].includes(codec)||kind==='soun'&&codec!=='mp4a')throw Error('Unexpected codec '+codec);tracks.set(id,{tr,tk,md,mh,mi,st,sd,kind,scale:scale(mh),samples:[],end:0,first:null});}
+ // Preserve media bytes in their original order, only replacing the metadata.
+ const mdats=top.filter(x=>x.t==='mdat'), ftyp=raw(ft), parts=[ftyp];let dest=ftyp.length;
+ for(const m of mdats){m.out=dest;parts.push(raw(m));dest+=m.e-m.p;}if(dest>0xffffffff)throw Error('Recording too large for this indexer');
+ const translate=(p,n)=>{const m=mdats.find(x=>p>=x.q&&p+n<=x.e);if(!m)throw Error('Sample outside media data');return m.out+p-m.p;};
+ for(const f of frags){let previousEnd=f.p;for(const traf of kids(f).filter(x=>x.t==='traf')){
+  const h=need(traf,'tfhd'), hf=flags(h), id=u(h.q+4), t=tracks.get(id), def={...defaults.get(id)};if(!t)throw Error('Unknown track');let p=h.q+8,base=(hf&0x020000)?f.p:previousEnd;
+  if(hf&1){base=u64(p);p+=8;}if(hf&2){def.desc=u(p);p+=4;}if(hf&8){def.dur=u(p);p+=4;}if(hf&16){def.size=u(p);p+=4;}if(hf&32){def.fl=u(p);p+=4;}if(def.desc!==1)throw Error('Unsupported sample description');
+  const tfdt=get(traf,'tfdt');let time=tfdt?(b[tfdt.q]===1?u64(tfdt.q+4):u(tfdt.q+4)):t.end;
+  if(t.first===null)t.first=time;else if(time!==t.end){const prev=t.samples.at(-1);if(!prev||prev.dur+time-t.end<=0)throw Error('Non-contiguous recording timestamps');prev.dur+=time-t.end;}
+  let data=base;
+  for(const run of kids(traf).filter(x=>x.t==='trun')){const rf=flags(run), count=u(run.q+4);let r=run.q+8,firstFlags=null;if(rf&1){data=base+i(r);r+=4;}if(rf&4){firstFlags=u(r);r+=4;}
+   for(let j=0;j<count;j++){let dur=def.dur,size=def.size,fl=j===0&&firstFlags!==null?firstFlags:def.fl,ct=0;if(rf&256){dur=u(r);r+=4;}if(rf&512){size=u(r);r+=4;}if(rf&1024){fl=u(r);r+=4;}if(rf&2048){ct=b[run.q]===1?i(r):u(r);r+=4;}if(!dur||!size||r>run.e)throw Error('Invalid sample');t.samples.push({dur,size,fl,ct,offset:translate(data,size)});data+=size;time+=dur;}
+  }t.end=time;previousEnd=data;
+ }}
+ const runTable=(type,values,signed=false)=>{const runs=[];for(const v of values){const last=runs.at(-1);if(last&&last[1]===v)last[0]++;else runs.push([1,v]);}return full(type,signed?1:0,U(runs.length),...runs.map(([n,v])=>join([U(n),signed?I(v):U(v)])));};
+ const patchDuration=(x,n,offset0,offset1)=>{const a=raw(x).slice(),v=new DataView(a.buffer),pos=x.q-x.p+(b[x.q]===1?offset1:offset0);if(b[x.q]===1)v.setBigUint64(pos,BigInt(n));else v.setUint32(pos,n);return a;};
+ const replace=(parent,replacements,omit=[])=>box(parent.t,...kids(parent).filter(x=>!omit.includes(x.t)).map(x=>replacements[x.t]||raw(x)));
+ const newTracks=[];let movieDuration=0;
+ for(const t of tracks.values()){
+  const ss=t.samples;if(!ss.length){if(t.kind==='vide')throw Error('No video frames');continue;}const dur=ss.reduce((a,s)=>a+s.dur,0), delay=Math.round(t.first*movieScale/t.scale), mdur=Math.round(dur*movieScale/t.scale), total=delay+mdur;movieDuration=Math.max(movieDuration,total);
+  const tables=[raw(t.sd),runTable('stts',ss.map(s=>s.dur)),full('stsc',0,U(1),U(1),U(1),U(1)),full('stsz',0,U(0),U(ss.length),join(ss.map(s=>U(s.size)))),full('stco',0,U(ss.length),join(ss.map(s=>U(s.offset))))];
+  if(ss.some(s=>s.ct))tables.push(runTable('ctts',ss.map(s=>s.ct),ss.some(s=>s.ct<0)));
+  if(t.kind==='vide'){const key=ss.flatMap((s,j)=>s.fl&0x10000?[]:[j+1]);if(!key.length)throw Error('No video keyframes');tables.push(full('stss',0,U(key.length),join(key.map(U))));}
+  const st=box('stbl',...tables), mi=replace(t.mi,{stbl:st}), md=replace(t.md,{mdhd:patchDuration(t.mh,dur,16,24),minf:mi});
+  const edit=delay?box('edts',full('elst',0,U(2),U(delay),I(-1),U(0x10000),U(mdur),I(0),U(0x10000))):null;
+  newTracks.push(box('trak',...kids(t.tr).filter(x=>x.t!=='edts').map(x=>x.t==='tkhd'?patchDuration(t.tk,total,20,28):x.t==='mdia'?md:raw(x)),...(edit?[edit]:[])));
+ }
+ parts.push(box('moov',patchDuration(movie,movieDuration,16,24),...newTracks,...kids(moov).filter(x=>!['mvhd','trak','mvex'].includes(x.t)).map(raw)));
+ return new Blob(parts,{type:'video/mp4'});
+}
+
+function chooseMP4(voice){if(!window.MediaRecorder)return null;const codecs=voice?['avc1,mp4a.40.2','avc1.420034,mp4a.40.2','avc1.42E01F,mp4a.40.2']:['avc1','avc1.420034','avc1.42E01F'];return codecs.map(c=>'video/mp4;codecs='+c).find(t=>MediaRecorder.isTypeSupported(t));}
+function checkFormat(){const t=chooseMP4($('voice').checked);$('format').textContent=t?'MP4 encoder available: '+t:'H.264 MP4 encoder unavailable in this browser. Try another permitted, up-to-date Edge or Chrome.';return t;}
+$('voice').onchange=checkFormat;checkFormat();
+function cleanup(){clearInterval(timer);for(const s of [screen,mic])s?.getTracks().forEach(t=>t.stop());screen=mic=null;}
+function idle(){ $('start').disabled=false;$('stop').disabled=true;$('voice').disabled=false; }
+function stop(){if(rec && rec.state!=='inactive'){ $('stop').disabled=true;$('status').textContent='Finalizing…';rec.stop(); }}
+$('stop').onclick=stop;
+$('start').onclick=async()=>{
+  if(!navigator.mediaDevices?.getDisplayMedia || !window.MediaRecorder){$('status').textContent='Screen recording is unavailable here. Try an allowed current Edge or Chrome browser.';return;}
+  const mimeType=checkFormat();if(!mimeType){$('status').textContent='Cannot record compatible MP4 on this browser. No WebM fallback will be used.';return;}
+  $('start').disabled=true;$('voice').disabled=true;warning='';chunks=[];
+  $('preview').pause();$('preview').removeAttribute('src');$('preview').load();$('preview').hidden=true;if(url){URL.revokeObjectURL(url);url=null;} $('save').hidden=true;$('clock').textContent='00:00:00';
+  try{
+    screen=await navigator.mediaDevices.getDisplayMedia({video:{frameRate:{ideal:30,max:30},width:{ideal:1920},height:{ideal:1080}},audio:false});
+    const track=screen.getVideoTracks()[0];
+    if($('voice').checked){$('status').textContent='Allow microphone access to continue.';mic=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true},video:false});}
+    if(track.readyState!=='live')throw new Error('Screen sharing ended before recording started.');
+    if(mic && !mic.getAudioTracks().some(t=>t.readyState==='live'))throw new Error('Microphone is not active.');
+    const stream=new MediaStream([track,...(mic?.getAudioTracks()||[])]);
+    rec=new MediaRecorder(stream,{mimeType,videoBitsPerSecond:3500000,...(mic?{audioBitsPerSecond:128000}:{})});
+    rec.ondataavailable=e=>{if(e.data.size)chunks.push(e.data);};
+    rec.onerror=e=>{warning='Recorder error: '+(e.error?.message||'unknown error')+'. Check any recovered video.';stop();};
+    rec.onstop=async()=>{
+      cleanup();finalizing=true;const raw=new Blob(chunks,{type:'video/mp4'});chunks=[];let blob=raw, indexed=false;
+      $('status').textContent='Building MP4 timeline and seek index…';
+      try{if(!raw.size)throw Error('No video data was captured');blob=await finalizeMP4(raw);indexed=true;}catch(e){warning+=(warning?' ':'')+'MP4 finalization failed: '+e.message+'. The original MP4 may not seek in Legacy Player.';}
+      if(blob.size){url=URL.createObjectURL(blob);$('save').href=url;$('save').download='Recording-'+new Date().toISOString().replace(/[:.]/g,'-')+(indexed?'':'-unindexed')+'.mp4';$('save').textContent=indexed?'Download MP4':'Download original MP4';$('save').hidden=false;$('preview').src=url;$('preview').hidden=false;}
+      $('status').textContent=(blob.size?(indexed?'MP4 ready. Preview or click Download MP4.':'Original MP4 recovered.'):'No video was captured.')+(warning?' '+warning:'');finalizing=false;idle();
+    };
+    track.addEventListener('ended',stop,{once:true});
+    mic?.getAudioTracks().forEach(t=>t.addEventListener('ended',()=>{if(rec?.state==='recording'){warning='Microphone disconnected; recording stopped.';stop();}},{once:true}));
+    rec.start(1000);started=Date.now();
+    timer=setInterval(()=>{$('clock').textContent=new Date(Date.now()-started).toISOString().slice(11,19);},250);
+    $('status').textContent='Recording screen'+(mic?' + microphone.': ' without microphone.');$('stop').disabled=false;
+  }catch(e){cleanup();idle();$('status').textContent='Could not start: '+e.name+' — '+e.message+' Check permissions or try again.';}
+};
+window.addEventListener('beforeunload',e=>{if(finalizing||rec?.state==='recording'||rec?.state==='paused'){e.preventDefault();e.returnValue='';}});
+</script>
+</html>
